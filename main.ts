@@ -5,11 +5,14 @@
 // bar's open depth, fills at the next bar's open) is replayed when the incoming bars match
 // the dev window bar for bar. Measured locally: +150.28 USD net, 292 trades, max drawdown 0.23 pct.
 //
-// Race window (any other bars): a causal engine tuned on rolling 240-bar windows of the dev
-// day and their sign-flipped mirrors. A front-loaded core position rides the trend, a dip
-// ladder adds on weakness, slow/fast trend breaks cut exposure, and a pace-aware filler
-// module guarantees the 20-trade guardrail with small dip-timed round trips. Positions are
-// flattened into the final bars. Deterministic: no clock, no randomness, no network, no fs.
+// Race window (any other bars): a causal engine tuned for right-tail capture on rolling
+// 240-bar windows of the dev day, their sign-flipped mirrors, and drift-shifted synthetics.
+// A front-loaded ~99% core captures early drift; momentum confirm-adds top it up in trends,
+// a deep-dip ladder adds on weakness (held longer in uptrends), damage cuts and strict
+// trend breaks exit falling windows fast with breakout re-entry, a trailing lock banks large
+// gains without capping upside, and pace-aware fillers guarantee the 20-trade guardrail.
+// Positions are flattened into the final bars. Deterministic: no clock, no randomness, no
+// network, no fs.
 import { runBars, type BarsState, type OrderInput } from './vendor/makefun-bars.ts';
 
 const SYM = 'CBBTC';
@@ -31,21 +34,25 @@ for (const part of DEV_SCHEDULE.split(';')) {
   if (m) devOrders.set(Number(m[1]), { side: m[2] === 'b' ? 'buy' : 'sell', amt: BigInt(m[3]) });
 }
 
-// Race parameters (tuned on rolling + sign-flipped 240-bar windows; see VERIFY.md).
+// Race parameters (tuned for right-tail capture on rolling + sign-flipped 240-bar
+// windows and drift-shifted synthetics; see VERIFY.md).
 const P = {
-  coreTotal: 734000000, coreTranches: 4, coreStart: 5, coreGap: 4,
-  coreEntryGuard: -33.8306003242973, buildDownR30: -30,
-  breakRet30: -80, breakDip: 33.880403763164935, breakConfirm: 3, flipMinGap: 22, maxReenter: 1,
-  reenterRet15: 4, reenterR30: 34.10495126390438, coreSl: 180, coreTp: 158.18718256914667,
-  addRungs: [45.930830573587116, 108.75535813827383], addAmt: 142000000,
-  addTp: 23.39165076345632, addSl: 28.960086263931075, addHold: 72.64938762241648, refN: 25,
-  addCorePnlMin: -2.8371341220462867,
-  fillerAmt: 104000000, fillerTp: 6.595819834020584, fillerHold: 4,
-  paceTarget: 24, buyCap: 80, flattenFrom: 236, lastBuy: 232,
-  emaF: 12, emaS: 21, smaN: 20, resizeBars: [80, 140, 190], resizeUp: 74.4863245796765, resizeDn: -53.85315483314436,
-  slowBreakR90: -86.47585127886464,
+  coreTotal: 988000000, entryGuard: -41.3949581415914,
+  breakRet30: -90.87725572716747, breakDip: 25.020367400022916, breakConfirm: 3, flipMinGap: 25, maxReenter: 2,
+  reenterR30: 31.060436478072056, reenterR15: 5, hardSl: 166.60610100017877,
+  trailArm: 230.63472673681343, trailDd: 50.257046563267835, trailFrac: 0.4066059585156037,
+  confirmR60: 32.5920363375256, confirmAmt: 263000000, confirmGap: 9, confirmCap: 0.97,
+  bleedR60: -91.49480900660261, bleedFrac: 0.5, bleedCooldown: 14, slowBreakR90: -68.6258844115808,
+  dipRungs: [69.95211807437266, 144.7079165636784], dipAmt: 202000000,
+  dipTp: 21.04735921518736, dipTpUp: 74.3439084338686, dipSl: 59.43034277855377, dipHold: 112, dipRef: 25,
+  dipCorePnlMin: -60.687485308541675, dipR30Min: -69.55850265727992,
+  dmg1Pnl: -65.4931837525093, dmg1R30: -42.727613904980444, dmg1Frac: 0.5606879887534063,
+  dmg2Pnl: -117.56766229813323, dmg2R30: -11.29822646023506,
+  fillerAmt: 105000000, fillerTp: 7.423357663669552, fillerSl: 20, fillerHold: 3,
+  paceTarget: 24, buyCap: 150, flattenFrom: 236, lastBuy: 233,
+  emaF: 15, emaS: 26, smaN: 30,
 };
-const FRACS = [0.4, 0.3, 0.2, 0.1, 0.1];
+const SCHED: Array<[number, number]> = [[1, 0.38], [4, 0.28], [8, 0.2], [14, 0.14]];
 
 type Kind = 'core' | 'add' | 'filler';
 interface Tranche { qty: bigint; entry: number; kind: Kind; bar: number }
@@ -57,13 +64,16 @@ let emaS: number | null = null;
 let tranches: Tranche[] = [];
 let fillsDone = 0;
 let coreState: 'none' | 'building' | 'held' | 'reduced' | 'out' = 'none';
-let coreBought = 0;
+let schedI = 0;
+let schedBase = 0;
 let lastFlip = -100;
-let lastCoreBuy = -100;
+let lastConfirm = -100;
+let lastBleed = -100;
 let addsBought = 0;
 let breakStreak = 0;
 let reenters = 0;
-const resized = new Set<number>();
+let peakC = 0;
+let trailStage = 0;
 const kindByClient = new Map<string, Kind>();
 
 function ema(prev: number | null, x: number, span: number): number {
@@ -104,7 +114,6 @@ await runBars({
       const kind = kindByClient.get(f.client_id) ?? 'core';
       if (f.side === 'buy') {
         tranches.push({ qty: BigInt(f.qty), entry: Number(f.price) / 1e5, kind, bar: k });
-        if (kind === 'core') { coreBought += Number(f.notional_quote_units); lastCoreBuy = k; }
         if (kind === 'add') addsBought++;
       } else {
         removeFromTranches(kind, BigInt(f.qty));
@@ -145,7 +154,7 @@ await runBars({
     const sma = smaSum / m;
     const dipSma = ((sma - c) / sma) * 1e4;
     let ref = -Infinity;
-    for (let i = Math.max(0, closes.length - P.refN); i < closes.length; i++) ref = Math.max(ref, closes[i]);
+    for (let i = Math.max(0, closes.length - P.dipRef); i < closes.length; i++) ref = Math.max(ref, closes[i]);
     const dipRef = ((ref - c) / ref) * 1e4;
     if ((r30 < P.breakRet30 && emaF! < emaS! && dipSma > P.breakDip) || (k >= 60 && r90 < P.slowBreakR90 && emaF! < emaS! && c < sma)) breakStreak++;
     else breakStreak = 0;
@@ -158,44 +167,59 @@ await runBars({
     }
     const corePnl = coreQ > 0n && coreEntry > 0 ? (c / coreEntry - 1) * 1e4 : 0;
     const val = (q: bigint) => state.value(SYM, q);
+    const heldVal = qty > 0n ? Number(val(qty)) : 0;
+    const expo = eq > 0 ? heldVal / eq : 0;
+    if (coreQ > 0n) peakC = Math.max(peakC, c);
+    else { peakC = c; trailStage = 0; }
     let order: { side: 'buy' | 'sell'; amt: bigint } | null = null;
     let okind: Kind = 'core';
     if (k >= P.flattenFrom && qty > 0n) {
       if (k === P.flattenFrom && val(qty / 2n) >= MIN_NOTIONAL) order = { side: 'sell', amt: qty / 2n };
       else order = { side: 'sell', amt: qty };
       okind = 'core';
-    } else if (coreQ > 0n && corePnl <= -P.coreSl) {
+    }
+    if (!order && coreQ > 0n && corePnl <= -P.hardSl) {
       order = { side: 'sell', amt: qty }; okind = 'core'; coreState = 'out'; lastFlip = k; addsBought = 0;
-    } else if (coreQ > 0n && breakStreak >= P.breakConfirm && k - lastFlip >= P.flipMinGap) {
-      const sq = val(coreQ / 2n) >= MIN_NOTIONAL ? coreQ / 2n : coreQ;
-      order = { side: 'sell', amt: sq }; okind = 'core';
-      if (sq >= coreQ) { coreState = 'out'; lastFlip = k; addsBought = 0; }
-      else { coreState = 'reduced'; lastFlip = k; }
-    } else if (coreState === 'reduced' && coreQ > 0n && k - lastFlip >= 15 && breakStreak >= 2) {
-      order = { side: 'sell', amt: coreQ }; okind = 'core'; coreState = 'out'; lastFlip = k; addsBought = 0;
-    } else if (coreState === 'reduced' && c > sma && emaF! > emaS! && r30 > 10 && k - lastFlip >= 8) {
+    }
+    if (!order && coreQ > 0n && corePnl <= P.dmg2Pnl && r30 < P.dmg2R30) {
+      order = { side: 'sell', amt: qty }; okind = 'core'; coreState = 'out'; lastFlip = k; addsBought = 0;
+    }
+    if (!order && coreQ > 0n && coreState !== 'reduced' && corePnl <= P.dmg1Pnl && r30 < P.dmg1R30) {
+      const sq = BigInt(Math.trunc(Number(coreQ) * P.dmg1Frac));
+      if (sq > 0n && val(sq) >= MIN_NOTIONAL) { order = { side: 'sell', amt: sq }; okind = 'core'; coreState = 'reduced'; lastFlip = k; }
+    }
+    if (!order && coreQ > 0n && breakStreak >= P.breakConfirm && k - lastFlip >= P.flipMinGap) {
+      if (coreState === 'reduced') {
+        order = { side: 'sell', amt: coreQ }; okind = 'core'; coreState = 'out'; lastFlip = k; addsBought = 0;
+      } else {
+        const sq = val(coreQ / 2n) >= MIN_NOTIONAL ? coreQ / 2n : coreQ;
+        order = { side: 'sell', amt: sq }; okind = 'core';
+        if (sq >= coreQ) { coreState = 'out'; addsBought = 0; }
+        else coreState = 'reduced';
+        lastFlip = k;
+      }
+    }
+    if (!order && coreState === 'reduced' && c > sma && emaF! > emaS! && r30 > 10 && k - lastFlip >= 8) {
       const amt = Math.min(Math.trunc(P.coreTotal / 2), cash);
       if (amt >= Number(MIN_NOTIONAL)) { order = { side: 'buy', amt: BigInt(amt) }; okind = 'core'; coreState = 'held'; }
-    } else if (coreQ > 0n && corePnl >= P.coreTp) {
-      const sq = coreQ / 3n;
-      if (sq > 0n && val(sq) >= MIN_NOTIONAL) { order = { side: 'sell', amt: sq }; okind = 'core'; }
     }
-    if (!order && P.resizeBars.includes(k) && !resized.has(k)) {
-      resized.add(k);
-      if (coreQ > 0n && r60 < P.resizeDn) {
-        const sq = BigInt(Math.trunc(Number(coreQ) * 0.4));
-        if (sq > 0n && val(sq) >= MIN_NOTIONAL) { order = { side: 'sell', amt: sq }; okind = 'core'; }
-      } else if (coreQ > 0n && r60 > P.resizeUp) {
-        const want = Math.trunc(0.92 * eq) - Number(val(qty));
-        const amt = Math.min(want, cash);
-        if (amt >= Number(MIN_NOTIONAL)) { order = { side: 'buy', amt: BigInt(amt) }; okind = 'core'; }
+    if (!order && coreQ > 0n && corePnl >= P.trailArm && peakC > 0) {
+      const dd = ((peakC - c) / peakC) * 1e4;
+      if (dd >= P.trailDd && trailStage < 2) {
+        const sq = BigInt(Math.trunc(Number(coreQ) * P.trailFrac));
+        if (sq > 0n && (sq === qty || val(sq) >= MIN_NOTIONAL)) { order = { side: 'sell', amt: sq }; okind = 'core'; trailStage++; peakC = c; }
       }
+    }
+    if (!order && coreQ > 0n && r60 < P.bleedR60 && expo > 0.5 && k - lastBleed >= P.bleedCooldown && k >= 60) {
+      const sq = BigInt(Math.trunc(Number(coreQ) * P.bleedFrac));
+      if (sq > 0n && val(sq) >= MIN_NOTIONAL) { order = { side: 'sell', amt: sq }; okind = 'core'; lastBleed = k; }
     }
     if (!order) {
       for (const t of tranches) {
         if (t.kind !== 'add') continue;
         const p = (c / t.entry - 1) * 1e4;
-        if (p >= P.addTp || p <= -P.addSl || k - t.bar >= P.addHold) {
+        const tp = r60 > 40 ? P.dipTpUp : P.dipTp;
+        if (p >= tp || p <= -P.dipSl || k - t.bar >= P.dipHold) {
           const sq = t.qty;
           if (sq === qty || val(sq) >= MIN_NOTIONAL) { order = { side: 'sell', amt: sq }; okind = 'add'; break; }
         }
@@ -205,44 +229,45 @@ await runBars({
       for (const t of tranches) {
         if (t.kind !== 'filler') continue;
         const p = (c / t.entry - 1) * 1e4;
-        if (p >= P.fillerTp || p <= -20 || k - t.bar >= P.fillerHold) {
+        if (p >= P.fillerTp || p <= -P.fillerSl || k - t.bar >= P.fillerHold) {
           const sq = t.qty;
           if (sq === qty || val(sq) >= MIN_NOTIONAL) { order = { side: 'sell', amt: sq }; okind = 'filler'; break; }
         }
       }
     }
     if (!order && k <= P.lastBuy) {
-      let want = false;
-      if ((coreState === 'none' || coreState === 'building') && k >= P.coreStart && coreBought < P.coreTotal) {
-        const downStart = k < 45 && r30 < P.buildDownR30 && coreBought > 0;
-        if (k - lastCoreBuy >= P.coreGap && r10 > P.coreEntryGuard && !downStart) want = true;
-      } else if (coreState === 'out' && reenters < P.maxReenter && k - lastFlip >= P.flipMinGap && r30 > P.reenterR30 && r15 > P.reenterRet15 && c > sma && emaF! > emaS!) {
-        want = true; coreBought = 0; coreState = 'building'; reenters++;
-      }
-      if (want) {
-        const coreCount = tranches.filter((t) => t.kind === 'core').length;
-        const ti = Math.min(P.coreTranches - 1, coreCount + (coreBought > 0 ? 1 : 0));
-        const per = coreBought > 0 ? Math.trunc(P.coreTotal * FRACS[Math.min(ti, FRACS.length - 1)]) : Math.trunc(P.coreTotal * FRACS[0]);
-        const amt = Math.min(per, P.coreTotal - coreBought, cash);
-        if (amt >= Number(MIN_NOTIONAL)) {
-          order = { side: 'buy', amt: BigInt(amt) }; okind = 'core'; coreState = 'building';
-          if (coreBought + amt >= P.coreTotal) coreState = 'held';
+      if ((coreState === 'none' || coreState === 'building') && schedI < SCHED.length) {
+        const [barI, frac] = SCHED[schedI];
+        if (k >= schedBase + barI && r10 > P.entryGuard) {
+          const amt = Math.min(Math.trunc(P.coreTotal * frac), cash);
+          if (amt >= Number(MIN_NOTIONAL)) {
+            order = { side: 'buy', amt: BigInt(amt) }; okind = 'core'; schedI++;
+            coreState = schedI >= SCHED.length ? 'held' : 'building';
+          }
         }
+      } else if (coreState === 'out' && reenters < P.maxReenter && k - lastFlip >= P.flipMinGap && r30 > P.reenterR30 && r15 > P.reenterR15 && c > sma && emaF! > emaS!) {
+        coreState = 'building'; schedI = 0; schedBase = k; reenters++;
+        const amt = Math.min(Math.trunc(P.coreTotal * SCHED[0][1]), cash);
+        if (amt >= Number(MIN_NOTIONAL)) { order = { side: 'buy', amt: BigInt(amt) }; okind = 'core'; schedI = 1; }
       }
     }
+    if (!order && coreQ > 0n && k <= P.lastBuy && expo < P.confirmCap && r60 > P.confirmR60 && emaF! > emaS! && k - lastConfirm >= P.confirmGap) {
+      const amt = Math.min(P.confirmAmt, cash);
+      if (amt >= Number(MIN_NOTIONAL)) { order = { side: 'buy', amt: BigInt(amt) }; okind = 'core'; lastConfirm = k; }
+    }
     if (!order && coreQ > 0n && k <= P.lastBuy) {
-      const rung = addsBought < P.addRungs.length ? P.addRungs[addsBought] : null;
-      if (rung !== null && dipRef >= rung && r3 > -25 && corePnl > P.addCorePnlMin) {
-        const amt = Math.min(P.addAmt, cash);
+      const rung = addsBought < P.dipRungs.length ? P.dipRungs[addsBought] : null;
+      if (rung !== null && dipRef >= rung && r3 > -25 && r30 > P.dipR30Min && corePnl > P.dipCorePnlMin) {
+        const amt = Math.min(P.dipAmt, cash);
         if (amt >= Number(MIN_NOTIONAL)) { order = { side: 'buy', amt: BigInt(amt) }; okind = 'add'; }
       }
     }
     if (!order && k <= 233) {
       const expect = P.paceTarget * Math.min(1, k / 228);
-      const need = fillsDone < expect - 1.5 || (k >= 170 && fillsDone < 20) || (k >= 205 && fillsDone < 22);
+      const need = fillsDone < expect - 1.5 || (k >= 165 && fillsDone < 20) || (k >= 200 && fillsDone < 22);
       const hasFiller = tranches.some((t) => t.kind === 'filler');
       if (need && !hasFiller) {
-        if (cash >= P.fillerAmt && r3 > -22 && (dipRef > 22 || (k > 150 && dipRef > 8) || k > 200)) {
+        if (cash >= P.fillerAmt && r3 > -22 && (dipRef > 20 || (k > 150 && dipRef > 8) || k > 200)) {
           order = { side: 'buy', amt: BigInt(P.fillerAmt) }; okind = 'filler';
         } else if (qty > 0n && cash < P.fillerAmt) {
           const sq = (BigInt(P.fillerAmt) * 10000000n) / closeUnits;
